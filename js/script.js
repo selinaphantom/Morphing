@@ -5,15 +5,25 @@
     const gallery = document.getElementById("gallery");
     const statusText = document.getElementById("statusText");
     const statusDetail = document.getElementById("statusDetail");
-    const reloadButton = document.getElementById("reloadButton");
     const categorySelect = document.getElementById("categorySelect");
     const selectionCount = document.getElementById("selectionCount");
-
+    
     let currentAnimations = [];
     let pairedByCategory = new Map();
     let roughGlyphsByLabel = new Map();
+    let neatGlyphsByLabel = new Map();
     let isLoading = false;
+    
+    let currentPage = 1;
+    const PAGE_SIZE = 100;
+    
     const svgTextCache = new Map();
+    
+    // 建立分頁區域，放在字體展示區下方
+    const paginationNav = document.createElement("nav");
+    paginationNav.className = "pagination";
+    paginationNav.setAttribute("aria-label", "字體分頁");
+    gallery.insertAdjacentElement("afterend", paginationNav);
 
     function setStatus(message, detail = "") {
         statusText.textContent = message;
@@ -49,24 +59,79 @@
         return `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(config.branch)}/${encodedPath}`;
     }
 
+
     async function getRepositoryFiles() {
         const { owner, repo } = getRepositoryInfo();
-        const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(config.branch)}?recursive=1`;
-        const response = await fetch(apiUrl, {
-            headers: { "Accept": "application/vnd.github+json" },
-            cache: "no-store"
-        });
-        if (!response.ok) {
-            if (response.status === 404) throw new Error("找不到 Repository 或 branch。請確認 font_dataset 與網站位於同一個公開 Repository，且 branch 設定正確。");
-            if (response.status === 403) throw new Error("GitHub API 暫時無法存取，可能已達未登入 API 請求限制，請稍後再試。");
-            throw new Error(`GitHub API 回應錯誤：HTTP ${response.status}`);
+        const branch = config.branch || "main";
+    
+        const apiUrl =
+            `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
+    
+        console.log("開始搜尋 GitHub Repository：", apiUrl);
+    
+        try {
+            // 最多等待 15 秒，避免畫面一直卡住
+            const response = await fetch(apiUrl, {
+                headers: {
+                    "Accept": "application/vnd.github+json"
+                },
+                cache: "no-store",
+                signal: AbortSignal.timeout(15000)
+            });
+    
+            console.log("GitHub API HTTP 狀態：", response.status);
+    
+            if (!response.ok) {
+                if (response.status === 404) {
+                    throw new Error(
+                        `找不到 Repository 或 branch：${owner}/${repo}/${branch}`
+                    );
+                }
+    
+                if (response.status === 403) {
+                    throw new Error(
+                        "GitHub API 請求受限（403），可能已達未登入 API 使用限制。"
+                    );
+                }
+    
+                throw new Error(`GitHub API 回應錯誤：HTTP ${response.status}`);
+            }
+    
+            const data = await response.json();
+    
+            if (data.truncated) {
+                throw new Error("GitHub 回傳的檔案清單不完整。");
+            }
+    
+            const paths = (data.tree || [])
+                .filter(item =>
+                    item.type === "blob" &&
+                    item.path.toLowerCase().endsWith(".svg")
+                )
+                .map(item => item.path);
+    
+            console.log("GitHub 找到 SVG 數量：", paths.length);
+            console.log("SVG 範例：", paths.slice(0, 10));
+    
+            if (paths.length === 0) {
+                throw new Error(
+                    "Repository 中找不到 SVG，請確認 font_dataset 資料夾位置。"
+                );
+            }
+    
+            return paths;
+    
+        } catch (error) {
+            if (error.name === "TimeoutError" || error.name === "AbortError") {
+                throw new Error(
+                    "連線 GitHub API 超過 15 秒仍未收到回應，請檢查網路或 GitHub API 是否可連線。"
+                );
+            }
+    
+            throw error;
         }
-        const data = await response.json();
-        if (data.truncated) throw new Error("GitHub 回傳的檔案清單遭到截斷，無法完整搜尋資料集。");
-        return (data.tree || [])
-            .filter(item => item.type === "blob" && item.path.toLowerCase().endsWith(".svg"))
-            .map(item => item.path);
     }
+
 
     function buildPairs(paths) {
         const rootParts = config.datasetPath.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
@@ -84,6 +149,7 @@
 
         const result = new Map();
         roughGlyphsByLabel = new Map();
+        neatGlyphsByLabel = new Map();
         for (const [category, files] of byCategory) {
             const pairs = [];
 
@@ -94,12 +160,20 @@
                 roughGlyphsByLabel.get(label).push({ category, path: roughPath });
             }
 
-            // 下方 56 個字的 Morph 動畫則必須同時有工整與潦草版本。
-            for (const [filename, source] of files.neat) {
-                const target = files.rough.get(filename);
-                if (!target) continue;
+            for (const [filename, neatPath] of files.neat) {
+            
                 const label = filename.replace(/\.svg$/i, "");
-                pairs.push({ label, category, source, target });
+                neatGlyphsByLabel.set(`${category}/${label}`, neatPath);
+                const roughPath = files.rough.get(filename);
+            
+                if (!roughPath) continue;
+            
+                pairs.push({
+                    label: label,
+                    category: category,
+                    source: neatPath,
+                    target: roughPath
+                });
             }
             if (pairs.length) result.set(category, pairs);
         }
@@ -119,16 +193,7 @@
             categorySelect.add(new Option(`${category}（${count} 組配對）`, category));
         }
         categorySelect.disabled = false;
-        selectionCount.textContent = `每個種類最多 56 個字｜每行 7 個字`;
-    }
-
-    function selectRandomPairs(category) {
-        const pairs = pairedByCategory.get(category) || [];
-    
-        // 最多顯示 56 個，不足 56 個就全部顯示
-        const maxCount = 56;
-    
-        return shuffle(pairs).slice(0, maxCount);
+        selectionCount.textContent = `每頁顯示 100 個字，每行 8 個字`;
     }
 
     async function getSvgText(path) {
@@ -151,8 +216,6 @@
         return document.importNode(doc.documentElement, true);
     }
 
-    // 將 SVG 暫時放入畫面外的測量區，讓瀏覽器計算真實筆畫範圍。
-    // 不假設 SVG 一定是 300x300、900x900，也不要求使用者知道元素種類。
     const SVG_NS = "http://www.w3.org/2000/svg";
     const NORMALIZED_SIZE = 300;
     const NORMALIZED_PADDING = 30;
@@ -279,7 +342,7 @@
         "stroke-opacity", "opacity", "clip-rule", "vector-effect", "paint-order"
     ];
 
-    function normalizeSvgForMorph(svg) {
+    function normalizeSvgForMorph(svg,enlarge = 1) {
         mountForMeasurement(svg);
         try {
             const paths = getMorphablePaths(svg);
@@ -308,16 +371,37 @@
             }).filter(Boolean);
 
             if (!pathRecords.length) throw new Error("SVG 路徑沒有可計算的筆畫長度。");
+
             const allPoints = pathRecords.flatMap(record => record.points);
+            
             const minX = Math.min(...allPoints.map(point => point.x));
             const maxX = Math.max(...allPoints.map(point => point.x));
             const minY = Math.min(...allPoints.map(point => point.y));
             const maxY = Math.max(...allPoints.map(point => point.y));
+            
             const boxWidth = Math.max(maxX - minX, 0.001);
             const boxHeight = Math.max(maxY - minY, 0.001);
-            const scale = (NORMALIZED_SIZE - NORMALIZED_PADDING * 2) / Math.max(boxWidth, boxHeight);
-            const offsetX = (NORMALIZED_SIZE - boxWidth * scale) / 2 - minX * scale;
-            const offsetY = (NORMALIZED_SIZE - boxHeight * scale) / 2 - minY * scale;
+            
+            const availableSize = NORMALIZED_SIZE - NORMALIZED_PADDING * 2;
+            
+            const scale = availableSize / Math.max(boxWidth, boxHeight);
+            
+            const finalScale = scale * enlarge;
+
+            function getMedian(values) {
+                const sorted = [...values].sort((a, b) => a - b);
+                const middle = Math.floor(sorted.length / 2);
+            
+                return sorted.length % 2 === 0
+                    ? (sorted[middle - 1] + sorted[middle]) / 2
+                    : sorted[middle];
+            }
+            
+            const centerX = getMedian(allPoints.map(point => point.x));
+            const centerY = getMedian(allPoints.map(point => point.y));
+            
+            const offsetX = NORMALIZED_SIZE / 2 - centerX * finalScale;
+            const offsetY = NORMALIZED_SIZE / 2 - centerY * finalScale;
 
             const normalizedSvg = document.createElementNS(SVG_NS, "svg");
             normalizedSvg.setAttribute("viewBox", `0 0 ${NORMALIZED_SIZE} ${NORMALIZED_SIZE}`);
@@ -327,15 +411,14 @@
 
             function scaleStrokeMetric(value) {
                 if (!value || value === "none" || value.includes("%")) return value;
-                return value.replace(/-?\d*\.?\d+(?:e[-+]?\d+)?/ig, number => String(Number(number) * scale));
+                return value.replace(/-?\d*\.?\d+(?:e[-+]?\d+)?/ig, number => String(Number(number) * finalScale));
             }
 
             for (const record of pathRecords) {
                 const points = record.points.map(point => ({
-                    x: point.x * scale + offsetX,
-                    y: point.y * scale + offsetY
+                    x: point.x * finalScale + offsetX,
+                    y: point.y * finalScale + offsetY
                 }));
-                // 對不連續的子路徑重新起筆，避免把不同筆畫錯誤連成一條線。
                 const commands = [];
                 let previous = null;
                 const gapThreshold = Math.max(9, Math.hypot(boxWidth, boxHeight) / 45 * scale);
@@ -361,28 +444,147 @@
         }
     }
 
-    // 原始句子優先採用 font_dataset 中的潦草 SVG；該字不存在才退回原始網頁字型。
-async function renderOriginalShowcase() {
 
-    // 等待自訂字體載入完成
-    if (document.fonts) {
-        await document.fonts.load(
-            '48pt "Afont115598018"'
-        );
+    async function renderOriginalShowcase(category) {
+        await document.fonts.load('48pt "Merge"');
+    
+        const lines = document.querySelectorAll(".phrase-line");
+    
+        for (const line of lines) {
+            const phrase = line.dataset.phrase;
+    
+            if (!phrase) continue;
+    
+            line.innerHTML = "";
+    
+            for (const char of phrase) {
+                // 空白直接保留
+                if (char === " ") {
+                    line.appendChild(document.createTextNode(" "));
+                    continue;
+                }
+    
+                // 找出工整與潦草 SVG
+                const neatPath = neatGlyphsByLabel.get(
+                    `${category}/${char}`
+                );
+    
+                const roughEntry = roughGlyphsByLabel
+                    .get(char)
+                    ?.find(item => item.category === category);
+    
+                // 找不到字體就顯示原始文字
+                if (!neatPath || !roughEntry) {
+                    line.appendChild(document.createTextNode(char));
+                    continue;
+                }
+    
+                try {
+                    // 讀取兩種 SVG
+                    const [rawNeatSvg, rawRoughSvg] = await Promise.all([
+                        loadSvg(neatPath),
+                        loadSvg(roughEntry.path)
+                    ]);
+    
+                    // 正規化 SVG
+                    const neatSvgText = normalizeSvgForMorph(
+                        rawNeatSvg, 1
+                    );
+    
+                    const roughSvgText = normalizeSvgForMorph(
+                        rawRoughSvg, 1.5
+                    );
+    
+                    // 解析 SVG
+                    const parser = new DOMParser();
+    
+                    const neatDoc = parser.parseFromString(
+                        neatSvgText,
+                        "image/svg+xml"
+                    );
+    
+                    const roughDoc = parser.parseFromString(
+                        roughSvgText,
+                        "image/svg+xml"
+                    );
+    
+                    const neatSvg = neatDoc.documentElement;
+                    const roughSvg = roughDoc.documentElement;
+    
+                    const sourcePaths = [
+                        ...neatSvg.querySelectorAll("path")
+                    ];
+    
+                    const targetPaths = [
+                        ...roughSvg.querySelectorAll("path")
+                    ];
+    
+                    // 路徑數量不同時，退回原始文字
+                    if (
+                        sourcePaths.length === 0 ||
+                        sourcePaths.length !== targetPaths.length
+                    ) {
+                        console.warn(`字體路徑數量不一致：${char}`);
+                        line.appendChild(
+                            document.createTextNode(char)
+                        );
+                        continue;
+                    }
+    
+                    // 建立字體容器
+                    const wrapper = document.createElement("span");
+    
+                    wrapper.style.display = "inline-block";
+                    wrapper.style.width = "1em";
+                    wrapper.style.height = "1em";
+                    wrapper.style.verticalAlign = "-0.15em";
+                    wrapper.style.overflow = "visible";
+    
+                    // 設定 SVG 大小
+                    const svgElement = document.importNode(
+                        neatSvg,
+                        true
+                    );
+                    
+                    svgElement.style.width = "100%";
+                    svgElement.style.height = "100%";
+                    svgElement.style.overflow = "visible";
+                    
+                    wrapper.appendChild(svgElement);
+                    line.appendChild(wrapper);
+                    
+                    const animatedSourcePaths = [
+                        ...svgElement.querySelectorAll("path")
+                    ];
+    
+                    // 建立工整與潦草之間的動畫
+                    const animations = animatedSourcePaths.map(
+                        (sourcePath, index) => {
+                    
+                            const targetPath = targetPaths[index];
+                    
+                            return gsap.to(sourcePath, {
+                                morphSVG: targetPath,
+                                duration: 2,
+                                ease: "expo.inOut",
+                                repeat: -1,
+                                yoyo: true
+                            });
+                        }
+                    );
+                    
+                    currentAnimations.push(...animations);
+    
+                } catch (error) {
+                    console.error(`字體動畫失敗：${char}`, error);
+    
+                    line.appendChild(
+                        document.createTextNode(char)
+                    );
+                }
+            }
+        }
     }
-
-    const phraseLines = document.querySelectorAll(".phrase-line");
-
-    phraseLines.forEach(line => {
-
-        const phrase = line.dataset.phrase || line.textContent;
-
-        // 保留原始文字，交由 CSS 字體 fallback 處理缺字
-        line.textContent = phrase;
-
-    });
-}
-
     function createCard(pair, sourceSvg, targetSvg) {
         const sourcePaths = [...sourceSvg.querySelectorAll("path")];
         const targetPaths = [...targetSvg.querySelectorAll("path")];
@@ -408,52 +610,147 @@ async function renderOriginalShowcase() {
         }));
         currentAnimations.push(...animations);
     }
+    
+    function renderPagination(totalPages) {
+        paginationNav.replaceChildren();
+    
+        function addPageButton(label, page, disabled = false, active = false) {
+            const button = document.createElement("button");
+    
+            button.type = "button";
+            button.className = "page-button";
+            button.textContent = label;
+            button.disabled = disabled;
+    
+            if (active) {
+                button.classList.add("active");
+                button.setAttribute("aria-current", "page");
+            }
+    
+            button.addEventListener("click", () => {
+                loadSelectedCategory(page);
+            });
+    
+            paginationNav.append(button);
+        }
+    
+        addPageButton("<<", 1, currentPage === 1);
+    
+        addPageButton("<", currentPage - 1, currentPage === 1);
+    
+        for (let page = 1; page <= totalPages; page++) {
+            addPageButton(
+                String(page),
+                page,
+                false,
+                page === currentPage
+            );
+        }
+    
+        addPageButton(">", currentPage + 1, currentPage === totalPages);
+    
+        addPageButton(">>", totalPages, currentPage === totalPages);
+    }
 
-    async function loadSelectedCategory() {
+    
+    async function loadSelectedCategory(page = currentPage) {
         if (isLoading) return;
+    
         const category = categorySelect.value;
         if (!category) return;
+    
+        const allPairs = pairedByCategory.get(category) || [];
+    
+        const totalPages = Math.ceil(allPairs.length / PAGE_SIZE);
+    
+        if (totalPages === 0) {
+            setStatus("找不到可顯示的字體。");
+            paginationNav.replaceChildren();
+            return;
+        }
+    
+        currentPage = Math.max(1, Math.min(page, totalPages));
+    
+        const startIndex = (currentPage - 1) * PAGE_SIZE;
+        const selected = allPairs.slice(
+            startIndex,
+            startIndex + PAGE_SIZE
+        );
+    
         isLoading = true;
-        reloadButton.disabled = true;
         categorySelect.disabled = true;
+
         currentAnimations.forEach(animation => animation.kill());
         currentAnimations = [];
-        gallery.replaceChildren();
+    
 
+        gallery.replaceChildren();
+    
+
+        paginationNav.querySelectorAll("button").forEach(button => {
+            button.disabled = true;
+        });
+    
         try {
-            if (typeof MorphSVGPlugin === "undefined") throw new Error("MorphSVGPlugin 載入失敗。請確認網路連線及 index.html 中的外掛網址。");
-            await renderOriginalShowcase(category);
-            const selected = selectRandomPairs(category);
-            setStatus(`正在載入「${category}」的隨機 ${selected.length} 個字…`);
-            const failed = [];
-            for (let i = 0; i < selected.length; i += 8) {
-                const batch = selected.slice(i, i + 8);
-                const results = await Promise.allSettled(batch.map(async pair => {
-                    const [rawSourceSvg, rawTargetSvg] = await Promise.all([loadSvg(pair.source), loadSvg(pair.target)]);
-                    const sourceSvg = normalizeSvgForMorph(rawSourceSvg);
-                    const targetSvg = normalizeSvgForMorph(rawTargetSvg);
-                    createCard(pair, sourceSvg, targetSvg);
-                }));
-                failed.push(...results.filter(result => result.status === "rejected"));
+            if (typeof MorphSVGPlugin === "undefined") {
+                throw new Error(
+                    "MorphSVGPlugin 載入失敗。請確認網路連線及 index.html 中的外掛網址。"
+                );
             }
-            const successCount = selected.length - failed.length;
+    
+            await renderOriginalShowcase(category);
+    
             setStatus(
-                `完成：${category} 成功顯示 ${successCount} / ${selected.length} 個字`,
-                failed.length ? `${failed.length} 個字載入失敗，詳細原因請查看瀏覽器 Console。` : "上方原始句子優先使用資料集中的潦草字；下方每個字持續在工整與潦草 SVG 之間變形。"
+                `正在載入「${category}」第 ${currentPage} / ${totalPages} 頁，共 ${selected.length} 個字…`
             );
+    
+            const failed = [];
+    
+            for (let i = 0; i < selected.length; i += 20) {
+                const batch = selected.slice(i, i + 20);
+    
+                const results = await Promise.allSettled(
+                    batch.map(async pair => {
+                        const [rawSourceSvg, rawTargetSvg] = await Promise.all([
+                            loadSvg(pair.source),
+                            loadSvg(pair.target)
+                        ]);
+    
+                        const sourceSvg = normalizeSvgForMorph(rawSourceSvg, 1);
+                        const targetSvg = normalizeSvgForMorph(rawTargetSvg, 1.5);
+    
+                        createCard(pair, sourceSvg, targetSvg);
+                    })
+                );
+    
+                failed.push(
+                    ...results.filter(result => result.status === "rejected")
+                );
+            }
+    
+            const successCount = selected.length - failed.length;
+    
+            setStatus(
+                `完成：「${category}」第 ${currentPage} / ${totalPages} 頁，成功顯示 ${successCount} / ${selected.length} 個字`,
+                failed.length
+                    ? `${failed.length} 個字載入失敗，詳細原因請查看瀏覽器 Console。`
+                    : `目前種類有 ${allPairs.length} 個配對字體，共 ${totalPages} 頁。`
+            );
+    
             failed.forEach(result => console.error(result.reason));
+    
         } catch (error) {
             console.error(error);
             setStatus("載入失敗", error.message);
+    
         } finally {
             isLoading = false;
-            reloadButton.disabled = false;
             categorySelect.disabled = false;
+    
+            renderPagination(totalPages);
         }
     }
-
     async function initialize() {
-        reloadButton.disabled = true;
         categorySelect.disabled = true;
         try {
             if (!config) throw new Error("找不到 config.js，請確認它位於 index.html 同一層目錄。");
@@ -466,11 +763,14 @@ async function renderOriginalShowcase() {
         } catch (error) {
             console.error(error);
             setStatus("載入失敗", error.message);
-            reloadButton.disabled = false;
         }
     }
-
-    categorySelect.addEventListener("change", loadSelectedCategory);
-    reloadButton.addEventListener("click", loadSelectedCategory);
+    
+    categorySelect.addEventListener("change", () => {
+        currentPage = 1;
+        loadSelectedCategory(1);
+    });
+    
+    
     initialize();
 })();
